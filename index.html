@@ -3201,7 +3201,7 @@
         
         // VERSION AND SYNC INFO
         const APP_VERSION = 'v2.0.0';
-        const APP_BUILD = '127';
+        const APP_BUILD = '128';
         const APP_UPDATED = '2026-10-15T13:30:00+07:00'; // tanggal rilis versi ini
         // Last sync = waktu terakhir data aplikasi tersimpan (localStorage 'tapelog*')
         let lastSyncTime = (() => { const v = localStorage.getItem('tapelogLastSync'); return v ? new Date(v) : new Date(); })();
@@ -3210,7 +3210,7 @@
             Storage.prototype.setItem = function (k, v) {
                 const changed = this === window.localStorage && /^tapelog/.test(k) && k !== 'tapelogLastSync' && k !== 'tapelogSidebarHidden' && this.getItem(k) !== String(v);
                 orig.call(this, k, v);
-                if (changed) {
+                if (changed && !(window.hubSync && hubSync.serverMode && hubSync.serverMode())) { // mode server: "Last sync" hanya diperbarui saat data benar-benar terkirim/diterima server
                     lastSyncTime = new Date();
                     try { orig.call(this, 'tapelogLastSync', lastSyncTime.toISOString()); } catch (e) {}
                     if (typeof updateSyncTime === 'function') updateSyncTime();
@@ -8239,6 +8239,7 @@ ${shippingProducts.map((p, i) => `  ${i + 1}. ${p.productName}
             if (!store(list)) return;
             audit(verify ? 'SJ_VERIFIED' : (sjEditingId ? 'SJ_DRAFT_UPDATED' : 'SJ_DRAFT_CREATED'), sj, `${sj.items.length} item`);
             toast(verify ? `✅ ${sj.sjNumber} terverifikasi. PDF siap dicetak oleh Admin Ambona.` : `💾 ${sj.sjNumber} disimpan sebagai Draft.`);
+            if (window.hubSync && hubSync.serverMode && hubSync.serverMode() && !hubSync.status().initialized) toast(`⚠️ Belum tersambung ke server — ${sj.sjNumber} baru tersimpan di perangkat ini dan dikirim otomatis saat tersambung lagi. Admin Ambona belum bisa melihatnya.`, 'err');
             sjEditingId = null; resetForm();
             sjFilter = verify ? 'VERIFIED' : 'DRAFT';
             sjShowView('list');
@@ -12771,6 +12772,7 @@ ${shippingProducts.map((p, i) => `  ${i + 1}. ${p.productName}
     // Aktif otomatis bila aplikasi dibuka dari Netlify (endpoint /.netlify/functions/api tersedia).
     (function () {
         const API = '/.netlify/functions/api';
+        const serverMode = /^https?:$/.test(location.protocol) && !/claude\.ai|claudeusercontent|anthropic/i.test(location.hostname); // aplikasi dibuka dari Netlify → seharusnya tersambung ke database bersama
         const EXCLUDE = new Set(['tapelogCurrentUser', 'tapelogSidebarHidden', 'tapelogLastSync', 'tapelogSeenBuild', 'tapelogJustLoggedOut', 'tapelogChatRead', 'tapelogChatPrefs', 'tapelogIncomingRowsBackup']);
         const syncable = k => typeof k === 'string' && /^tapelog[A-Za-z0-9_]+$/.test(k) && !EXCLUDE.has(k);
         const LIVE = new Set(['tapelogAuditTrail', 'tapelogFinanceAudit', 'tapelogChat', 'tapelogChatTagDone']); // diperbarui langsung di layar, tidak perlu muat ulang
@@ -12847,7 +12849,7 @@ ${shippingProducts.map((p, i) => `  ${i + 1}. ${p.productName}
 
         // ---- status di header ----
         function dot(s, title) {
-            const meta = document.getElementById('app-meta'); if (!meta || !enabled) return;
+            const meta = document.getElementById('app-meta'); if (!meta || (!enabled && !(serverMode && s === 'err'))) return;
             let d = document.getElementById('hub-sync-dot');
             if (!d) { d = document.createElement('span'); d.id = 'hub-sync-dot'; meta.appendChild(d); }
             const tx = s === 'ok' ? '☁️ Tersinkron' : s === 'busy' ? '⏳ Menyimpan…' : s === 'off' ? '☁️ Belum aktif' : '⚠️ Offline';
@@ -12860,15 +12862,30 @@ ${shippingProducts.map((p, i) => `  ${i + 1}. ${p.productName}
         Storage.prototype.setItem = function (k, v) {
             const before = this === LS ? lsGet(k) : null;
             rawSet.call(this, k, v);
-            const track = this === LS && !applying && enabled && syncable(k) && lsGet(k) !== before;
+            const track = this === LS && !applying && tracking() && syncable(k) && lsGet(k) !== before;
             if (track) { gen[k] = (gen[k] || 0) + 1; dirty.add(k); saveDirty(); schedulePush(); }
         };
         Storage.prototype.removeItem = function (k) {
-            const track = this === LS && !applying && enabled && syncable(k) && this.getItem(k) != null;
+            const track = this === LS && !applying && tracking() && syncable(k) && this.getItem(k) != null;
             rawRemove.call(this, k);
             if (track) { gen[k] = (gen[k] || 0) + 1; dirty.add(k); saveDirty(); schedulePush(); }
         };
+        // perubahan dicatat juga saat server belum tersambung (perangkat yang sudah pernah sinkron) → dikirim saat tersambung lagi
+        function tracking() { return enabled || (serverMode && lsGet('hubInit') === '1'); }
         function schedulePush(ms) { clearTimeout(pushTimer); pushTimer = setTimeout(push, ms ?? 1200); }
+        // data yang berubah di perangkat ini tapi belum pernah terkirim (mis. diinput saat tab berjalan offline di build lama)
+        // → bandingkan dengan isi server terakhir yang diketahui (hubBase); hanya data baru/berubah, bukan yang hilang
+        function findUnsynced() {
+            if (lsGet('hubInit') !== '1') return [];
+            const B = baseAll(), out = [];
+            Object.keys(LS).filter(syncable).forEach(k => {
+                if (dirty.has(k) || !B[k]) return;
+                const b = B[k]; let h; try { h = hashes(lsGet(k)); } catch (e) { return; }
+                if (Object.keys(h).some(id => b[id] !== h[id])) { dirty.add(k); out.push(k); }
+            });
+            if (out.length) { saveDirty(); console.log('[hub] data belum terkirim ditemukan:', out); }
+            return out;
+        }
 
         // kirim semua kelompok data yang berubah sekaligus (paralel, maks 4) — bukan satu per satu
         async function pushKey(k) {
@@ -13019,7 +13036,7 @@ ${shippingProducts.map((p, i) => `  ${i + 1}. ${p.productName}
         // sinkron pertama setelah login dari server
         async function firstSync(pre) {
             const neverSynced = lsGet('hubInit') !== '1';
-            if (!neverSynced) { initialized = true; const ch = await pull({ silent: true }); return ch === false ? true : ch; }
+            if (!neverSynced) { initialized = true; findUnsynced(); const ch = await pull({ silent: true }); return ch === false ? true : ch; }
             // semua data diambil dalam 1 panggilan (lebih cepat); bila server lama → per kelompok data
             let all = pre && pre.versions && pre.data ? pre : null; if (!all) try { const a = await api('all', { timeout: 45000 }); if (a.ok && a.j.versions && a.j.data) all = a.j; } catch (e) {}
             const r = all ? { ok: true, j: all } : await api('meta'); if (!r.ok) throw new Error('meta ' + r.status);
@@ -13048,27 +13065,27 @@ ${shippingProducts.map((p, i) => `  ${i + 1}. ${p.productName}
 
         // ---- login lewat server ----
         const origLogin = window.handlePINLogin;
-        const ping = (async () => {
-            if (!/^https?:$/.test(location.protocol) || /claude\.ai|claudeusercontent|anthropic/i.test(location.hostname)) return null;
-            try { const r = await api('ping', { timeout: 8000 }); if (r.ok && r.j.ok) { enabled = true; return r.j; } } catch (e) {}
+        async function tryPing(timeout) {
+            try { const r = await api('ping', { timeout }); if (r.ok && r.j.ok) { enabled = true; return r.j; } } catch (e) {}
             return null;
-        })();
+        }
+        const ping = serverMode ? tryPing(10000) : Promise.resolve(null);
         // ditandai langsung di antrean yang tersimpan (hubDirty) → tidak hilang walau halaman dimuat ulang sebelum sinkron siap
         const touch = k => { if (!syncable(k)) return; dirty.add(k); saveDirty(); if (enabled && initialized) schedulePush(); };
         const flushTouch = () => { if (dirty.size && enabled && initialized) schedulePush(300); };
-        window.hubSync = { ping, pull, push, touch, status: () => ({ enabled, initialized, dirty: [...dirty], ver: ver(), token: !!token() }), merge3 };
+        window.hubSync = { ping, pull, push, touch, status: () => ({ enabled, initialized, dirty: [...dirty], ver: ver(), token: !!token() }), merge3, serverMode: () => serverMode, findUnsynced };
 
         function loginErr(msg) { const e = document.getElementById('login-error'); if (e) { e.textContent = msg; e.classList.add('show'); } const p = document.getElementById('login-pin'); if (p) p.value = ''; }
         window.handlePINLogin = async function (event) {
             if (event) event.preventDefault();
             const btn = document.querySelector('#login-form button[type=submit]'); if (btn) btn.disabled = true;
             try {
-                const info = await ping;
+                const info = (await ping) || (enabled ? {} : await tryPing(10000)); // tersambung lagi setelah halaman dibuka → login lewat server
                 if (!info) return origLogin.call(this, event);
                 const username = document.getElementById('login-username').value.trim(), pin = document.getElementById('login-pin').value.trim();
                 const fresh0 = lsGet('hubInit') !== '1';
                 let r; try { r = await api('login', { body: { username, pin, all: fresh0 }, timeout: 45000 }); } catch (e) { r = null; }
-                if (!r || r.status >= 500) { toast('⚠️ Server tidak bisa dihubungi — login memakai data di perangkat ini (offline).', 'err'); return origLogin.call(this, event); }
+                if (!r || r.status >= 500) { toast('⚠️ Server tidak bisa dihubungi — login memakai data di perangkat ini (offline). Data dikirim otomatis saat tersambung lagi.', 'err'); enabled = false; origLogin.call(this, event); offlineMode(); return; }
                 if (r.status === 409) { // server masih kosong
                     origLogin.call(this, event);
                     const u = me(); if (u && String(u.role).toUpperCase() === 'SUPER_ADMIN') setTimeout(() => offerBootstrap(username, pin), 700);
@@ -13157,21 +13174,48 @@ ${shippingProducts.map((p, i) => `  ${i + 1}. ${p.productName}
             renderStashCard();
         }
 
-        (async () => {
-            const info = await ping; if (!info) return;
+        // server belum bisa dihubungi saat halaman dibuka → JANGAN diam-diam offline terus: tampilkan status & coba lagi berkala
+        let reconnecting = false, recTimer = null;
+        function offlineMode() {
+            if (!serverMode || enabled) return;
+            if (me()) dot('err', 'Tidak tersambung ke server. Data yang diinput tersimpan di perangkat ini dan dikirim otomatis saat tersambung lagi — perangkat lain belum bisa melihatnya.');
+            clearTimeout(recTimer); recTimer = setTimeout(reconnect, 20000);
+        }
+        async function reconnect() {
+            if (enabled || reconnecting) return; reconnecting = true;
+            try {
+                const info = await tryPing(20000);
+                if (!info) return offlineMode();
+                console.log('[hub] tersambung lagi ke server');
+                await startOnline(info, true);
+            } finally { reconnecting = false; }
+        }
+        window.addEventListener('online', () => { if (!enabled) reconnect(); });
+        document.addEventListener('visibilitychange', () => { if (!document.hidden && !enabled) reconnect(); });
+        document.addEventListener('submit', e => { if (e.target && e.target.id === 'login-form' && !enabled) setTimeout(offlineMode, 1500); }, true);
+
+        async function startOnline(info, late) {
             const u = me();
             try { if (sessionStorage.getItem('hubRelogin')) { sessionStorage.removeItem('hubRelogin'); setTimeout(() => loginErr('🔒 Sesi berakhir — silakan login lagi.'), 300); } } catch (e) {}
             if (!info.initialized) { if (u) dot('off', 'Database bersama belum aktif. Logout lalu login sebagai SUPER_ADMIN di perangkat dengan data terlengkap.'); return; }
             if (!token() || lsGet('hubInit') !== '1') {
                 // database bersama aktif tapi perangkat/tab ini belum login lewat server → login ulang
+                if (u && late) { dot('err', 'Tersambung ke server, tetapi sesi ini belum login lewat server. Logout lalu login lagi agar data terkirim.'); toast('⚠️ Server sudah bisa dihubungi. Logout lalu login lagi agar data di perangkat ini terkirim ke server.', 'err'); return; }
                 if (u) { try { sessionStorage.removeItem('tapelogCurrentUser'); sessionStorage.setItem('hubRelogin', '1'); } catch (e) {} location.reload(); }
                 return;
             }
             initialized = true; dot('busy');
-            restoreSection();
+            if (!late) restoreSection();
+            const lost = findUnsynced(); // data yang tertinggal di perangkat ini dikirim dulu (pull tidak menimpa key yang masih antre)
             const ch = await pull({ silent: true });
-            if (ch && ch.some(k => !LIVE.has(k)) && u) { needReload = true; maybeReload(true); } // hanya bila belum mulai dipakai; selain itu muncul tombol "Muat ulang"
+            if (dirty.size) await push();
+            if (lost.length || late) { const n = lost.length; if (!dirty.size && (n || late)) toast(n ? `☁️ ${n} kelompok data yang tertinggal di perangkat ini sudah terkirim ke server.` : '☁️ Tersambung lagi ke server — data sudah tersinkron.'); }
+            if (ch && ch.some(k => !LIVE.has(k)) && u) { needReload = true; maybeReload(!late); } // hanya bila belum mulai dipakai; selain itu muncul tombol "Muat ulang"
             startLoop();
+        }
+        (async () => {
+            const info = await ping; if (!info) return offlineMode();
+            await startOnline(info, false);
         })();
         // logout: token dihapus supaya perangkat bersama tidak tetap tersambung
         // Logout: data tersimpan di server (Google Sheets) → salinan sementara di perangkat ini dihapus
